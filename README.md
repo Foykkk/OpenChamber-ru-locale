@@ -1,4 +1,4 @@
-# OpenChamber: русская локаль после обновлений
+# OpenChamber: русский язык, русификация.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![OpenChamber 2.10.1](https://img.shields.io/badge/OpenChamber-2.10.1-green.svg)](#проверено)
