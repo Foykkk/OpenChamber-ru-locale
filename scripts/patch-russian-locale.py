@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 """Add a real Russian locale to the installed OpenChamber web UI.
 
 The patch is idempotent and safe to re-run after an OpenChamber update:
@@ -662,9 +662,9 @@ MAIN_REPLACEMENTS = (
         r'\1"ru"\2',
     ),
     (
-        '"ru","startup"',
-        r'(restoreLocale:\(\)=>\{const \w+=\w+,\w+=\w+;h\()(\w+)\(\),("startup")',
-        r'\1\2(),"ru",\3',
+        'h("ru","startup"',
+        r'(restoreLocale:\(\)=>\{const \w+=\w+,\w+=\w+;h\()(?:\w+\(\),(?:"ru",)?)?("startup")',
+        r'\1"ru",\2',
     ),
 )
 
@@ -1090,6 +1090,12 @@ def asar_ru_enabled() -> bool:
     data = ASAR.read_bytes()
     header, _, data_start = _asar_header(data)
     entries = dict(_iter_asar_files(header))
+    # OpenChamber 2.11.2 bundles the web server into dist-bundle/main.mjs
+    # instead of keeping these three server files as separate ASAR entries.
+    # The web bundle is checked independently; absent legacy entries are expected.
+    legacy_present = any(path in entries for path in ASAR_REPLACEMENTS)
+    if not legacy_present:
+        return True
     for path, variants in ASAR_REPLACEMENTS.items():
         entry = entries.get(path)
         if entry is None:
@@ -1109,19 +1115,24 @@ def patch_asar(check_only: bool = False) -> bool:
     header, json_size, data_start = _asar_header(data)
     entries = dict(_iter_asar_files(header))
     edits = []
-    for path, variants in ASAR_REPLACEMENTS.items():
-        entry = entries.get(path)
-        if entry is None:
-            raise SystemExit(f"asar entry not found: {path}")
-        start = data_start + int(entry["offset"])
-        size = int(entry["size"])
-        patched, changed = _apply_asar_variants(
-            bytes(data[start : start + size]), variants, path
-        )
-        if changed:
-            if len(patched) != size:
-                raise SystemExit(f"asar entry size changed in {path}")
-            edits.append((path, entry, start, size, patched))
+    legacy_present = any(path in entries for path in ASAR_REPLACEMENTS)
+    if legacy_present:
+        for path, variants in ASAR_REPLACEMENTS.items():
+            entry = entries.get(path)
+            if entry is None:
+                missing = ', '.join(path for path in ASAR_REPLACEMENTS if path not in entries)
+                raise SystemExit(f"asar entry not found: {missing}")
+            start = data_start + int(entry["offset"])
+            size = int(entry["size"])
+            patched, changed = _apply_asar_variants(
+                bytes(data[start : start + size]), variants, path
+            )
+            if changed:
+                if len(patched) != size:
+                    raise SystemExit(f"asar entry size changed in {path}")
+                edits.append((path, entry, start, size, patched))
+    else:
+        print("asar: legacy server entries absent; using bundled dist-bundle")
     for path in DESKTOP_ASAR_PATHS:
         entry = entries.get(path)
         if entry is None:
