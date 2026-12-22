@@ -148,8 +148,9 @@ try {
     $verifyScript = Join-Path $scripts 'verify-ru-patch.ps1'
     $backupScript = Join-Path $scripts 'backup-openchamber-config.ps1'
     $evidenceScript = Join-Path $scripts 'collect-ru-fix-evidence.ps1'
+    $restartScript = Join-Path $scripts 'restart-openchamber.ps1'
 
-    foreach ($file in @($runScript, $verifyScript, $backupScript, $evidenceScript)) {
+    foreach ($file in @($runScript, $verifyScript, $backupScript, $evidenceScript, $restartScript)) {
         if (-not (Test-Path -LiteralPath $file)) { Fail "missing script: $file" }
     }
 
@@ -277,9 +278,21 @@ try {
             Write-Output $evidence.Text
         }
 
+        if ($Mode -eq 'auto') {
+            $continuationLog = Join-Path $stateDir 'automatic-restart.log'
+            $restart = Invoke-PS -File $restartScript -ScriptArgs @(
+                '-RepairDesktopProjectStore',
+                '-AfterScript', $PSCommandPath,
+                '-AfterArguments', '-Mode', 'auto', '-Note', 'automatic post-restart verification',
+                '-ContinuationLog', $continuationLog
+            )
+            Show-Result $restart
+            if ($restart.Code -ne 0) { Fail 'automatic restart failed' }
+            Write-Output 'RESTART_STARTED: OpenChamber закрыт и открыт автоматически; проекты восстановлены перед запуском.'
+            exit 0
+        }
         Write-Output ''
-        Write-Output 'RESTART_REQUIRED: полностью перезапусти OpenChamber (закрыть из трея и открыть заново).'
-        Write-Output 'Затем запусти -Mode auto ещё раз — скрипт проверит main.log и зафиксирует VERIFIED.'
+        Write-Output 'RESTART_REQUIRED: полностью перезапусти OpenChamber или запусти scripts\restart-openchamber.ps1 -RepairDesktopProjectStore.'
         exit 3
     }
 
