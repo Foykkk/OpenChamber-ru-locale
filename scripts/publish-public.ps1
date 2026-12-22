@@ -96,7 +96,7 @@ if ($DryRun) {
     exit 0
 }
 
-Invoke-Git @('add', '--', 'README.md', 'AI-PROMPT.md', 'LICENSE', '.gitignore', 'data', 'scripts')
+Invoke-Git @('add', '--', 'README.md', 'AI-PROMPT.md', 'PUBLIC-UPDATE.md', 'RESTART-OPENCHAMBER.md', 'LICENSE', '.gitignore', 'data', 'scripts')
 
 $staged = @(& git.exe -C $root diff --cached --name-only)
 if ($LASTEXITCODE -ne 0) { throw 'git diff --cached failed' }
