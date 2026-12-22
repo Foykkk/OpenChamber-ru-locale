@@ -10,13 +10,13 @@
             довередка uk->ru, прогресс в кэше data\ru-translations.json;
             при недоборе RU_FIX_TRANSLATION_INCOMPLETE, exit 5 — не CLEAN) ->
             offline patch при необходимости -> node --check -> evidence ->
-            ожидание перезапуска. После перезапуска при повторном запуске сам
-            проверяет main.log и фиксирует VERIFIED.
+             отдельный процесс перезапуска и проверки (VERIFIED в журнале).
+  resume    проверка после автоматического перезапуска, без повторного патча.
   diagnose  только диагностика, без изменений установки.
   apply     принудительно применить offline-патч и проверить.
   verify    только node --check (asar + web bundles).
 
-Ничего не удаляет, asar не пересобирает, OpenChamber не перезапускает.
+Не удаляет пользовательские данные и не пересобирает app.asar.
 Все пути берутся от расположения скриптов — можно запускать из любой точки.
 
 .EXAMPLE
@@ -25,10 +25,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\ru-fix.ps1 -Mode aut
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('auto', 'diagnose', 'apply', 'verify')]
+    [ValidateSet('auto', 'resume', 'diagnose', 'apply', 'verify')]
     [string]$Mode = 'auto',
 
-    [string]$Note = ''
+    [string]$Note = '',
+    [string]$RestartStartedAt = ''
 )
 
 Set-StrictMode -Version Latest
@@ -127,6 +128,50 @@ function Get-AppLog {
     return $info
 }
 
+function Start-RestartWorker {
+    param([string]$RestartScript, [string]$FixScript, [string]$PendingPath)
+    $continuationLog = Join-Path (Split-Path -Parent $PendingPath) 'automatic-restart.log'
+    # Pass one encoded command; powershell.exe -File cannot bind array arguments.
+    $command = @'
+$ErrorActionPreference = 'Stop'
+$log = '{0}'
+$mutex = New-Object Threading.Mutex($false, 'Local\OpenChamberRuFixRestart')
+if (-not $mutex.WaitOne(0)) {{ exit 0 }}
+try {{
+    if (-not (Test-Path -LiteralPath '{1}')) {{ exit 0 }}
+    $startedAt = [DateTimeOffset]::Now.ToString('o')
+    Add-Content -LiteralPath $log -Encoding UTF8 -Value "$startedAt RESTART_WORKER_STARTED"
+    & '{2}' -RepairDesktopProjectStore -ContinuationLog $log
+    $code = $LASTEXITCODE
+    if ($code -ne 0) {{
+        Add-Content -LiteralPath $log -Encoding UTF8 -Value "RESTART_WORKER_EXIT: $code"
+        exit $code
+    }}
+    & '{3}' -Mode resume -RestartStartedAt $startedAt *>&1 | Out-File -LiteralPath $log -Append -Encoding utf8 -Width 4096
+    $code = $LASTEXITCODE
+    Add-Content -LiteralPath $log -Encoding UTF8 -Value "RESTART_WORKER_EXIT: $code"
+    exit $code
+}} catch {{
+    Add-Content -LiteralPath $log -Encoding UTF8 -Value "RESTART_WORKER_ERROR: $($_.Exception.Message)"
+    exit 1
+}} finally {{
+    $mutex.ReleaseMutex()
+    $mutex.Dispose()
+}}
+'@
+    $parameters = @($continuationLog, $PendingPath, $RestartScript, $FixScript) |
+        ForEach-Object { $_.Replace("'", "''") }
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes(($command -f $parameters)))
+    # WMI starts outside the OpenChamber/OpenCode process tree that is being shut down.
+    $powershell = Join-Path $PSHOME 'powershell.exe'
+    $worker = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+        CommandLine = "`"$powershell`" -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -EncodedCommand $encoded"
+    }
+    if ($worker.ReturnValue -ne 0) { Fail "could not launch restart worker: WMI code $($worker.ReturnValue)" }
+    Write-Output "RESTART_STARTED: запущен отдельный процесс перезапуска и проверки (PID $($worker.ProcessId))."
+    Write-Output "Журнал: $continuationLog"
+}
+
 function Get-Evidence {
     param([string]$EvidenceScript, [string]$EvidenceNote)
     # Empty argument would reach the child powershell.exe as a dangling -Note
@@ -149,6 +194,7 @@ try {
     $backupScript = Join-Path $scripts 'backup-openchamber-config.ps1'
     $evidenceScript = Join-Path $scripts 'collect-ru-fix-evidence.ps1'
     $restartScript = Join-Path $scripts 'restart-openchamber.ps1'
+    $pendingPath = Join-Path $stateDir 'pending.json'
 
     foreach ($file in @($runScript, $verifyScript, $backupScript, $evidenceScript, $restartScript)) {
         if (-not (Test-Path -LiteralPath $file)) { Fail "missing script: $file" }
@@ -159,6 +205,9 @@ try {
     if ($log.version) { $version = $log.version }
     Write-Output "RU_FIX: mode=$Mode"
 
+    if ($RestartStartedAt -and $Mode -ne 'resume') { Fail '-RestartStartedAt requires -Mode resume' }
+    if ($Mode -eq 'resume' -and -not (Test-Path -LiteralPath $pendingPath)) { Fail 'no pending restart' }
+
     if ($Mode -eq 'verify') {
         Write-Step 'Verify (node --check asar + bundles)'
         $verify = Invoke-PS -File $verifyScript
@@ -167,10 +216,12 @@ try {
         exit 0
     }
 
-    Write-Step 'Backup configs'
-    $backup = Invoke-PS -File $backupScript
-    Show-Result $backup
-    if ($backup.Code -ne 0) { Fail 'backup failed' }
+    if ($Mode -ne 'resume') {
+        Write-Step 'Backup configs'
+        $backup = Invoke-PS -File $backupScript
+        Show-Result $backup
+        if ($backup.Code -ne 0) { Fail 'backup failed' }
+    }
 
     Write-Step 'Patch status'
     $statusResult = Invoke-PS -File $runScript -ScriptArgs @('-Mode', 'status', '-Json')
@@ -267,7 +318,6 @@ try {
         if (-not (Test-Path -LiteralPath $stateDir)) {
             New-Item -ItemType Directory -Path $stateDir -Force | Out-Null
         }
-        $pendingPath = Join-Path $stateDir 'pending.json'
         [IO.File]::WriteAllText($pendingPath, (($pending | ConvertTo-Json -Depth 8) + "`n"), (New-Object Text.UTF8Encoding($false)))
 
         Write-Step 'Evidence (restart pending)'
@@ -279,16 +329,7 @@ try {
         }
 
         if ($Mode -eq 'auto') {
-            $continuationLog = Join-Path $stateDir 'automatic-restart.log'
-            $restart = Invoke-PS -File $restartScript -ScriptArgs @(
-                '-RepairDesktopProjectStore',
-                '-AfterScript', $PSCommandPath,
-                '-AfterArguments', '-Mode', 'auto', '-Note', 'automatic post-restart verification',
-                '-ContinuationLog', $continuationLog
-            )
-            Show-Result $restart
-            if ($restart.Code -ne 0) { Fail 'automatic restart failed' }
-            Write-Output 'RESTART_STARTED: OpenChamber закрыт и открыт автоматически; проекты восстановлены перед запуском.'
+            Start-RestartWorker -RestartScript $restartScript -FixScript $PSCommandPath -PendingPath $pendingPath
             exit 0
         }
         Write-Output ''
@@ -296,42 +337,50 @@ try {
         exit 3
     }
 
-    if ($Mode -eq 'auto') {
-        $pendingPath = Join-Path $stateDir 'pending.json'
+    if ($Mode -in @('auto', 'resume')) {
+        if ($Mode -eq 'resume' -and ($needsPatch -or [int]$status.pendingTranslations -gt 0)) {
+            Write-Output 'VERIFY_FAILED: установка изменилась; нужен новый запуск -Mode auto.'
+            exit 4
+        }
         $pending = $null
         if (Test-Path -LiteralPath $pendingPath) {
             try {
                 $pending = [IO.File]::ReadAllText($pendingPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
             } catch {
-                $pending = $null
+                Fail 'invalid pending restart state'
             }
+            if (-not $pending) { Fail 'pending restart state is empty' }
         }
 
         if ($pending) {
-            $restarted = $false
-            if ($log.lastStart) {
-                if (-not $pending.lastStart) {
-                    $restarted = $true
-                } elseif ($log.lastStart -ne $pending.lastStart) {
-                    $restarted = $true
-                } else {
-                    try {
-                        $created = [DateTimeOffset]::Parse($pending.createdAt)
-                        $started = [DateTime]::ParseExact($log.lastStart, 'yyyy-MM-dd HH:mm:ss.fff', [Globalization.CultureInfo]::InvariantCulture)
-                        if ($started -gt $created.LocalDateTime) { $restarted = $true }
-                    } catch {
-                        $restarted = $false
-                    }
-                }
+            $created = [DateTimeOffset]::Parse($pending.createdAt)
+            if ($RestartStartedAt) {
+                $restartStarted = [DateTimeOffset]::Parse($RestartStartedAt)
+                if ($restartStarted -gt $created) { $created = $restartStarted }
             }
+            $deadline = [DateTime]::UtcNow.AddSeconds(30)
+            do {
+                $log = Get-AppLog
+                $started = [DateTime]::MinValue
+                $restarted = $log.lastStart -and [DateTime]::TryParseExact(
+                    $log.lastStart, 'yyyy-MM-dd HH:mm:ss.fff', [Globalization.CultureInfo]::InvariantCulture,
+                    [Globalization.DateTimeStyles]::None, [ref]$started
+                ) -and $started -gt $created.LocalDateTime
+                if ($restarted -or -not $RestartStartedAt -or [DateTime]::UtcNow -ge $deadline) { break }
+                Start-Sleep -Seconds 1
+            } while ($true)
 
             if (-not $restarted) {
+                if (-not $RestartStartedAt -and $Mode -eq 'auto') {
+                    Start-RestartWorker -RestartScript $restartScript -FixScript $PSCommandPath -PendingPath $pendingPath
+                    exit 0
+                }
                 Write-Step 'Evidence (restart still pending)'
                 $evidence = Get-Evidence -EvidenceScript $evidenceScript -EvidenceNote 'restart still pending'
                 if ($evidence.Code -eq 0 -and $evidence.Json) {
                     Write-Output "evidence: $($evidence.Json.evidenceFile)"
                 }
-                Write-Output 'RESTART_PENDING: перезапусти OpenChamber полностью и запусти -Mode auto снова.'
+                Write-Output 'RESTART_PENDING: в main.log нет подтверждения нового запуска.'
                 exit 3
             }
 

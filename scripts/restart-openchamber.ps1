@@ -1,21 +1,17 @@
-<#
+﻿<#
 .SYNOPSIS
-Close and reopen the installed OpenChamber application.
+Закрывает и заново открывает установленный OpenChamber.
 
 .DESCRIPTION
-By default this script does not touch settings, projects, sessions, databases,
-or installation files. With -RepairDesktopProjectStore it backs up and repairs
-the desktop project store from the local settings after all processes exit.
-
-.PARAMETER NoForce
-Do not force-close processes that remain after the graceful wait.
+Штатно завершает окно и локальный фоновый сервер OpenChamber. Опционально
+восстанавливает список проектов после остановки, затем запускает приложение.
 #>
 [CmdletBinding()]
 param(
-    [int]$GraceSeconds = 10,
-    [int]$StartDelaySeconds = 2,
-    [string]$AfterScript = '',
-    [string[]]$AfterArguments = @(),
+    [ValidateRange(1, 120)]
+    [int]$GraceSeconds = 20,
+    [ValidateRange(1, 120)]
+    [int]$StartupSeconds = 40,
     [string]$ContinuationLog = '',
     [switch]$RepairDesktopProjectStore,
     [switch]$NoForce
@@ -24,20 +20,33 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$exe = Join-Path $env:LOCALAPPDATA 'Programs\@openchamberelectron\OpenChamber.exe'
-$processPattern = '^OpenChamber(?: Extension| Server| Git)?$'
+$install = Join-Path $env:LOCALAPPDATA 'Programs\@openchamberelectron'
+$exe = Join-Path $install 'OpenChamber.exe'
+$serviceExe = Join-Path $install 'OpenChamber Server.exe'
+$profileDir = Join-Path $env:APPDATA 'OpenChamber'
+$controlScript = Join-Path $PSScriptRoot 'openchamber-server-control.mjs'
+$sessionId = (Get-Process -Id $PID).SessionId
+$clock = [Diagnostics.Stopwatch]::StartNew()
 
-function Get-OpenChamberProcesses {
-    return @(Get-Process -ErrorAction SilentlyContinue |
-        Where-Object { $_.ProcessName -match $processPattern })
+function Get-OpenChamberComponents {
+    Get-CimInstance Win32_Process -Filter "SessionId=$sessionId AND (Name LIKE 'OpenChamber%' OR Name LIKE 'opencode%')" |
+        Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith("$install\", [StringComparison]::OrdinalIgnoreCase) }
+}
+
+function Get-Desktop {
+    param($Components)
+    $Components | Where-Object { $_.ExecutablePath -eq $exe -and $_.CommandLine -and $_.CommandLine -notmatch '\s--type(?:=|\s)' }
 }
 
 function Write-Continuation {
     param([string]$Message)
+    $Message = "{0:O} elapsedMs={1} {2}" -f [DateTimeOffset]::Now, $clock.ElapsedMilliseconds, $Message
     Write-Output $Message
     if ($ContinuationLog) {
         $parent = Split-Path -Parent $ContinuationLog
-        if (-not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
+        if (-not (Test-Path -LiteralPath $parent)) {
+            New-Item -ItemType Directory -Path $parent -Force | Out-Null
+        }
         Add-Content -LiteralPath $ContinuationLog -Value $Message -Encoding UTF8
     }
 }
@@ -74,67 +83,129 @@ function Repair-DesktopProjectStore {
     if ($code -ne 0 -or -not ($output -match 'DESKTOP_PROJECT_STORE_(OK|REPAIRED)')) { throw 'desktop project store repair failed' }
 }
 
-if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
-    Write-Output "OPENCHAMBER_RESTART_ERROR: executable not found: $exe"
+function Invoke-ServiceControl {
+    param([string]$NodeExe, [int]$ServiceId, [string]$Method)
+    # Native stderr is captured without allowing PowerShell 5.1 to interrupt recovery.
+    $ErrorActionPreference = 'Continue'
+    $output = @(& $NodeExe $controlScript $profileDir $ServiceId $Method 2>&1)
+    if ($LASTEXITCODE -ne 0) { throw ($output -join "`n") }
+    Write-Continuation ($output -join "`n")
+}
+
+function Wait-ForExit {
+    param([Diagnostics.Process[]]$Processes, [string]$Stage)
+    $deadline = $clock.ElapsedMilliseconds + $GraceSeconds * 1000
+    foreach ($process in $Processes) {
+        $left = [Math]::Max(0, $deadline - $clock.ElapsedMilliseconds)
+        if (-not $process.WaitForExit([int]$left)) {
+            throw "$Stage timed out; pid=$($process.Id)"
+        }
+    }
+}
+
+if ($sessionId -eq 0 -or -not (Test-Path -LiteralPath $exe -PathType Leaf)) {
+    Write-Continuation 'OPENCHAMBER_RESTART_ERROR: desktop session or executable unavailable'
     exit 1
 }
 
-$processes = @(Get-OpenChamberProcesses)
-Write-Continuation "OPENCHAMBER_RESTART: processes=$(@($processes).Count)"
+$closing = $false
+$app = $null
+try {
+    $components = @(Get-OpenChamberComponents)
+    $desktop = @(Get-Desktop $components)
+    $servers = @($components | Where-Object ExecutablePath -eq $serviceExe)
+    if ($desktop.Count -gt 1 -or $servers.Count -gt 1) {
+        throw 'multiple OpenChamber instances in this session; cannot select one profile'
+    }
+    $node = Get-Command node.exe -CommandType Application | Select-Object -First 1
+    if (-not (Test-Path -LiteralPath $controlScript -PathType Leaf)) { throw 'service control helper is missing' }
+    if ($servers.Count) {
+        Invoke-ServiceControl $node.Source $servers[0].ProcessId 'getServiceStatus'
+    }
 
-foreach ($process in $processes) {
-    try {
-        if ($process.MainWindowHandle -ne 0) {
-            [void]$process.CloseMainWindow()
+    $components | ForEach-Object { Write-Continuation "OPENCHAMBER_OLD_COMPONENT: pid=$($_.ProcessId) name=$($_.Name)" }
+    # Keep process handles so a reused PID is never mistaken for the old process.
+    $old = @($components | ForEach-Object {
+        $process = Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue
+        if ($process) {
+            try { $null = $process.Handle; $process } catch { if (-not $process.HasExited) { throw } }
         }
-    } catch {
-        Write-Output "OPENCHAMBER_RESTART: graceful close skipped for pid=$($process.Id)"
+    })
+    $closing = $true
+    if ($desktop.Count) {
+        $gui = $old | Where-Object Id -eq $desktop[0].ProcessId
+        if ($gui -and -not $gui.HasExited) {
+            if ($gui.MainWindowHandle -eq 0) {
+                # The single-instance app reveals its existing window on activation.
+                Start-Process -FilePath $exe -WorkingDirectory $install
+                $deadline = $clock.ElapsedMilliseconds + $GraceSeconds * 1000
+                do {
+                    Start-Sleep -Milliseconds 100
+                    $gui.Refresh()
+                } while (-not $gui.HasExited -and $gui.MainWindowHandle -eq 0 -and $clock.ElapsedMilliseconds -lt $deadline)
+            }
+            if (-not $gui.HasExited -and -not $gui.CloseMainWindow()) {
+                throw "could not request desktop close; pid=$($gui.Id)"
+            }
+            Wait-ForExit -Processes @($gui) -Stage 'desktop shutdown'
+            Write-Continuation "OPENCHAMBER_DESKTOP_STOPPED: pid=$($gui.Id)"
+        }
     }
-}
 
-$deadline = [DateTime]::UtcNow.AddSeconds([Math]::Max(0, $GraceSeconds))
-do {
-    Start-Sleep -Milliseconds 250
-    $remaining = @(Get-OpenChamberProcesses)
-} while (@($remaining).Count -gt 0 -and [DateTime]::UtcNow -lt $deadline)
-
-if (@($remaining).Count -gt 0) {
-    if ($NoForce) {
-        Write-Output 'OPENCHAMBER_RESTART_ERROR: processes still running after graceful close'
-        exit 2
+    if ($servers.Count) {
+        $server = $old | Where-Object Id -eq $servers[0].ProcessId
+        if ($server -and -not $server.HasExited) {
+            Invoke-ServiceControl $node.Source $server.Id 'shutdown'
+            Wait-ForExit -Processes @($server) -Stage 'service shutdown'
+        }
+        Write-Continuation "OPENCHAMBER_SERVICE_STOPPED: pid=$($servers[0].ProcessId)"
     }
-    foreach ($process in $remaining) {
-        Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+    # Crashpad can outlive Electron and does not own application state or the server.
+    $crashpadIds = @($components | Where-Object CommandLine -Match '\s--type=crashpad-handler(?:\s|$)' | ForEach-Object ProcessId)
+    Wait-ForExit -Processes @($old | Where-Object Id -NotIn $crashpadIds) -Stage 'component shutdown'
+    $remaining = @(Get-OpenChamberComponents | Where-Object CommandLine -NotMatch '\s--type=crashpad-handler(?:\s|$)')
+    if ($remaining.Count) { throw "components appeared during shutdown; pids=$($remaining.ProcessId -join ',')" }
+    foreach ($crashpad in @($old | Where-Object { $_.Id -in $crashpadIds -and -not $_.HasExited })) {
+        Write-Continuation "OPENCHAMBER_CRASHPAD_RETAINED: pid=$($crashpad.Id)"
     }
-    Start-Sleep -Seconds 1
-    if (@(Get-OpenChamberProcesses).Count -gt 0) {
-        Write-Output 'OPENCHAMBER_RESTART_ERROR: could not close all OpenChamber processes'
-        exit 3
+    Write-Continuation 'OPENCHAMBER_COMPONENTS_STOPPED'
+
+    if ($RepairDesktopProjectStore) {
+        Repair-DesktopProjectStore
     }
-}
 
-if ($RepairDesktopProjectStore) {
-    try { Repair-DesktopProjectStore }
-    catch {
-        Write-Continuation ("OPENCHAMBER_RESTART_ERROR: desktop project store repair failed: {0}" -f $_.Exception.Message)
-        exit 4
+    $app = Start-Process -FilePath $exe -WorkingDirectory $install -PassThru
+    Write-Continuation "OPENCHAMBER_START_REQUESTED: pid=$($app.Id)"
+    $deadline = $clock.ElapsedMilliseconds + $StartupSeconds * 1000
+    do {
+        $app.Refresh()
+        if ($app.HasExited) { throw "new desktop exited with code $($app.ExitCode)" }
+        $fresh = @(Get-OpenChamberComponents | Where-Object ExecutablePath -eq $serviceExe)
+        if ($app.MainWindowHandle -ne 0 -and (-not $servers.Count -or $fresh.Count -eq 1)) {
+            if ($servers.Count) {
+                $ErrorActionPreference = 'Continue'
+                $status = @(& $node.Source $controlScript $profileDir $fresh[0].ProcessId getServiceStatus --ready 2>&1)
+                $code = $LASTEXITCODE
+                $ErrorActionPreference = 'Stop'
+                if ($code -eq 2) {
+                    Start-Sleep -Milliseconds 150
+                    continue
+                }
+                if ($code -ne 0) { throw ($status -join "`n") }
+                Write-Continuation ($status -join "`n")
+            }
+            $serviceId = if ($fresh.Count -eq 1) { $fresh[0].ProcessId } else { 'none' }
+            Write-Continuation "OPENCHAMBER_RESTART_OK: pid=$($app.Id) serverPid=$serviceId"
+            exit 0
+        }
+        Start-Sleep -Milliseconds 150
+    } while ($clock.ElapsedMilliseconds -lt $deadline)
+    throw 'new desktop or its server did not start before the deadline'
+} catch {
+    Write-Continuation "OPENCHAMBER_RESTART_ERROR: $($_.Exception.Message)"
+    if ($closing -and -not $app -and -not @(Get-Desktop @(Get-OpenChamberComponents)).Count) {
+        $recovered = Start-Process -FilePath $exe -WorkingDirectory $install -PassThru
+        Write-Continuation "OPENCHAMBER_RECOVERY_START_REQUESTED: pid=$($recovered.Id)"
     }
+    exit 1
 }
-
-Start-Sleep -Seconds ([Math]::Max(0, $StartDelaySeconds))
-Start-Process -FilePath $exe -WorkingDirectory (Split-Path -Parent $exe) | Out-Null
-Start-Sleep -Seconds 2
-
-if (@(Get-OpenChamberProcesses).Count -eq 0) {
-    Write-Output 'OPENCHAMBER_RESTART_ERROR: application did not start'
-    exit 4
-}
-
-Write-Output 'OPENCHAMBER_RESTART_OK'
-if ($AfterScript) {
-    if (-not (Test-Path -LiteralPath $AfterScript -PathType Leaf)) { Write-Continuation "OPENCHAMBER_RESTART_ERROR: continuation script not found: $AfterScript"; exit 5 }
-    $continuationArgs = @('-NoProfile','-ExecutionPolicy','Bypass','-File',$AfterScript) + @($AfterArguments)
-    Start-Process -FilePath 'powershell.exe' -ArgumentList $continuationArgs -WindowStyle Normal | Out-Null
-    Write-Continuation 'OPENCHAMBER_RESTART: continuation started'
-}
-exit 0

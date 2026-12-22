@@ -44,8 +44,12 @@ OpenChamber при автообновлении заменяет свои фай
       автоматически; если этот маркер получен при `-Mode apply`, запусти
       `scripts\restart-openchamber.ps1 -RepairDesktopProjectStore`, затем
       снова `-Mode auto`.
-    - `RESTART_PENDING` (exit 3) — перезапуск не распознан: повтори
-      `scripts\restart-openchamber.ps1`, затем повтори `-Mode auto`.
+   - `RESTART_STARTED` (exit 0) — перезапуск запущен отдельно. Проверь итог
+     текущего прогона в `state/automatic-restart.log`: `VERIFIED` и
+     `RESTART_WORKER_EXIT: 0` означают успех. Закрытие приложения может
+     прервать текущий чат, но фоновая проверка продолжится.
+   - `RESTART_PENDING` или `OPENCHAMBER_RESTART_ERROR` — покажи причину из
+     `state/automatic-restart.log`, не сообщай об успехе.
    - `RU_FIX_TRANSLATION_INCOMPLETE` (exit 5) — часть новых строк не переведена
      (лимит частоты Google). Прогресс сохранён в кэше. Повтори `-Mode auto`
      через несколько минут (может понадобиться 2–3 раза). Не сообщай успех.
@@ -90,6 +94,6 @@ OpenChamber, чтобы задача появилась в UI. Скрипт ид
 
 ## Критерий успеха
 
-Вывод `VERIFIED` (или `CLEAN`) от `scripts\ru-fix.ps1 -Mode auto` и понятное
+Вывод `CLEAN` или подтверждённый `VERIFIED` и понятное
 сообщение пользователю на русском: что сделано, нужен ли перезапуск, как
 повторить при следующем обновлении.

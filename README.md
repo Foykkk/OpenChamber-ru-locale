@@ -66,7 +66,7 @@ OpenChamber автоматически обновляется, а каждое �
   `%LOCALAPPDATA%\Programs\@openchamberelectron`.
 - PowerShell 5.1+ (встроен в Windows).
 - Python 3.11+ (нужен патчеру; ищется в usual местах установки или в PATH).
-- Node.js (нужен для проверки синтаксиса после патча).
+- Node.js LTS (проверка синтаксиса и штатное завершение фонового сервера).
 
 ## Установка
 
@@ -91,7 +91,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\ru-fix.ps1 -Mode aut
 1. Запусти `-Mode auto`. Если нужен restart, скрипт сам закроет процессы
    OpenChamber, создаст backup desktop project store, восстановит локальные
    проекты, откроет приложение и продолжит проверку.
-2. Дождись `VERIFIED` — это означает, что локаль, запуск и проекты проверены.
+2. При `RESTART_STARTED` смотри результат текущего прогона в
+   `state/automatic-restart.log`. Успех — `VERIFIED` и `RESTART_WORKER_EXIT: 0`.
+   При `CLEAN` перезапуск не нужен.
 
 Если на первом шаге было `RU_FIX_TRANSLATION_INCOMPLETE` (exit 5) — часть новых
 uk-строк пока не переведена (ограничение частоты переводчика). Прогресс
@@ -137,7 +139,7 @@ uk-строк пока не переведена (ограничение час�
 
 | Команда | Что делает |
 |---|---|
-| `-Mode auto` | Полный цикл: бэкап → проверка → переводы → патч → проверка синтаксиса → ожидание перезапуска; после перезапуска фиксирует VERIFIED |
+| `-Mode auto` | Бэкап → проверка → переводы и патч при необходимости → автоматический перезапуск и проверка |
 | `-Mode diagnose` | Только диагностика, ничего не меняет |
 | `-Mode apply` | Принудительный патч + проверка (обычно не нужен) |
 | `-Mode verify` | Только проверка синтаксиса (node --check) |
@@ -148,8 +150,9 @@ uk-строк пока не переведена (ограничение час�
 |---|---|---|---|
 | `CLEAN` | 0 | Патч уже актуален | Ничего; перезапуск не нужен |
 | `VERIFIED` | 0 | Всё восстановлено и проверено после перезапуска | Готово |
+| `RESTART_STARTED` | 0 | Запущен отдельный процесс перезапуска | Смотри итог в `state/automatic-restart.log` |
 | `RESTART_REQUIRED` | 3 | Нужен ручной restart в неавтоматическом режиме | Запусти `restart-openchamber.ps1 -RepairDesktopProjectStore` |
-| `RESTART_PENDING` | 3 | Перезапуск ещё не распознан | Перезапусти OpenChamber и повтори |
+| `RESTART_PENDING` | 3 | Новый запуск не подтверждён | Проверь `state/automatic-restart.log` и `main.log` |
 | `RESTART_ERRORS` | 4 | В логе после перезапуска есть ошибки | Посмотри вывод, открой [issue](https://github.com/Foykkk/OpenChamber-ru-locale/issues) |
 | `RU_FIX_TRANSLATION_INCOMPLETE` | 5 | Часть строк не переведена (лимит частоты) | Повтори позже — кэш продолжит с места остановки |
 | `RU_FIX_RESULT: needs patch` | 2 | diagnose: нужен патч | Запусти `-Mode auto` |
@@ -210,6 +213,7 @@ scripts/                        скрипты
   backup-openchamber-config.ps1 бэкап конфигов
   collect-ru-fix-evidence.ps1   сбор доказательств состояния (evidence)
   restart-openchamber.ps1       автоматический перезапуск после патча
+  openchamber-server-control.mjs  штатная остановка локального сервера
 data/
   ru-translations.json          кэш переводов uk→ru (важно, не удалять)
   ru-openchamber-copy.js        шаблон словаря подсказок

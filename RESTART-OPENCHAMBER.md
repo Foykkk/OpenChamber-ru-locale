@@ -7,11 +7,13 @@ For a manual restart with project repair, run:
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\restart-openchamber.ps1 -RepairDesktopProjectStore
 ```
 
-The helper asks OpenChamber to close, waits up to 10 seconds, force-closes
-only remaining `OpenChamber*` processes, starts the installed
-`OpenChamber.exe`, and prints `OPENCHAMBER_RESTART_OK` after a new process is
-visible. With `-RepairDesktopProjectStore`, it first backs up Chromium's
-desktop project store and rebuilds it from local `settings.json`.
+The helper closes the desktop and sends the local server its normal shutdown
+command. It waits for the old application processes, then starts OpenChamber
+without a fixed delay. Chromium crash reporters may exit separately.
+With `-RepairDesktopProjectStore` the helper first backs up and repairs the
+desktop project store from local `settings.json` before launching.
+`OPENCHAMBER_RESTART_OK` confirms a new window and, when there was a local
+server, a new ready server.
 
 It does not delete `settings.json`, `preferences.json`, session data,
 `opencode.db`, `app.asar`, or repository files. The repair switch writes only
@@ -23,5 +25,7 @@ Then run:
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\ru-fix.ps1 -Mode auto
 ```
 
-Use `-NoForce` when unsaved work must be preserved; the script will stop
-instead of force-closing a remaining process.
+The helper never force-closes processes. In `-Mode auto` it runs outside
+the application process tree and writes the outcome to
+`state/automatic-restart.log`; `RESTART_STARTED` only confirms that the
+worker was launched.
