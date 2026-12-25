@@ -1,7 +1,7 @@
 # OpenChamber: русский язык, русификация.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![OpenChamber 2.11.2](https://img.shields.io/badge/OpenChamber-2.11.2-green.svg)](#проверено)
+[![OpenChamber 2.12.0](https://img.shields.io/badge/OpenChamber-2.12.0-green.svg)](#проверено)
 [![Windows 10/11](https://img.shields.io/badge/Windows-10%2F11-blue.svg)](#требования)
 
 **Установка и восстановление русского интерфейса OpenChamber после его обновлений.**
@@ -224,6 +224,25 @@ uk-строк пока не переведена (ограничение час�
 Переводы новых uk-строк идут через Google translate с кэшем
 (`data\ru-translations.json`): при лимитах частоты прогресс не теряется.
 
+## Снимок перед обновлением (пре-апдейтный гейт)
+
+Обновления OpenChamber иногда ломают список проектов на десктопе (leveldb).
+Чтобы было откуда восстановиться, сделай снимок рабочего состояния **до**
+установки обновления:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\snapshot-before-update.ps1
+```
+
+Скрипт читает текущую версию, копирует `%APPDATA%\OpenChamber\Local Storage\leveldb`,
+`settings.json` и `preferences.json` в `~/.config/openchamber/snapshots/pre-update-<stamp>/`,
+проверяет каждый файл по SHA-256 и хранит последние 5 снимков. Маркер
+`PRE_UPDATE_OK: ... okay to update` означает, что обновляться можно.
+
+После обновления скрипт при повторном запуске покажет `GATE_UPDATED` (версия
+сменилась) — это сигнал запустить пост-апдейтную фазу (`-Mode auto`). Ничего не
+меняет в оригиналах и само обновление не триггерит.
+
 ## Структура репозитория
 
 ```
@@ -236,14 +255,22 @@ scripts/                        скрипты
   backup-openchamber-config.ps1 бэкап конфигов
   collect-ru-fix-evidence.ps1   сбор доказательств состояния (evidence)
   restart-openchamber.ps1       автоматический перезапуск после патча
-  openchamber-server-control.mjs  штатная остановка локального сервера
+  repair-openchamber-projects.ps1  ремонт settings.json из .bak-*
   repair-openchamber-project-store.cjs  восстановление локального списка проектов
+  snapshot-before-update.ps1    пре-апдейтный гейт: версия + снимок (см. ниже)
+  uninstall-ru-patch.ps1        откат патча (проверка хешей по ru-patch-state.json)
+  openchamber-server-control.mjs  штатная остановка локального сервера
+  ru-fix.cmd                    обёртка двойного клика (-Mode auto)
 data/
   ru-translations.json          кэш переводов uk→ru (важно, не удалять)
   ru-openchamber-copy.js        шаблон словаря подсказок
+  ru-en-translations.json       кэш en→ru
+  ru-ai-overrides.json          ручные исправления переводов
+  ru-verification.json          записи верификации патча
 LICENSE                         лицензия (MIT)
 AI-PROMPT.md                    промпт для ИИ-агента, который всё сделает сам
 RESTART-OPENCHAMBER.md          инструкция автоматического перезапуска
+PUBLIC-UPDATE.md                регламент обновления публичного репозитория
 backups/                        создаётся при патче (в git не попадает)
 state/                          состояние и доказательства (в git не попадает)
 ```
@@ -270,8 +297,12 @@ state/                          состояние и доказательств
 
 ## Проверено
 
-На OpenChamber 2.11.2 проверены патч и штатный перезапуск рабочего стола и
-локального сервера. Для публичной версии отдельно проверены запуск фонового
-процесса с передачей параметров и `-Mode verify` (7 из 7 проверок).
+На OpenChamber 2.12.0 проверены: патч (словари в формате backtick — якоря
+ищутся по стабильным литералам, а не по именам минифицированных файлов),
+штатный перезапуск рабочего стола и локального сервера, восстановление списка
+проектов, пре-апдейтный гейт. `-Mode verify` — все проверки пройдены.
+
+Для публичной версии не включены: двух-ПК синхронизация и ключ DeepL
+(перевод новых строк идёт через Google Translate с кэшем).
 
 Поддерживает: [Foykkk](https://github.com/Foykkk).
