@@ -4,10 +4,9 @@
 
 .DESCRIPTION
 Вызывает status/check/verify в машинном JSON, читает main.log и сохраняет
-снимок в state\last-run-<stamp>.json (рядом со скриптами, в корне репозитория;
-плюс last-run.json для guard). Ошибки в логе ищутся только после последнего
-запуска приложения, поэтому старые падения не мешают новому отчёту.
-Систему не меняет.
+снимок в locale/state/last-run-<stamp>.json (плюс last-run.json для guard).
+Ошибки в логе ищутся только после последнего запуска приложения, поэтому
+старые падения не мешают новому отчёту. Систему не меняет.
 
 .PARAMETER Json
 Вернуть машинный JSON.
@@ -16,8 +15,32 @@
 Короткая заметка для отчёта.
 
 .EXAMPLE
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\collect-ru-fix-evidence.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File locale/scripts/collect-ru-fix-evidence.ps1
 #>
+# =============================================================================
+# collect-ru-fix-evidence.ps1 - one JSON snapshot proving the RU patch state
+#
+# RESPONSIBILITY: run status/check/verify/projects checks in JSON, read the
+#   tail of OpenChamber's main.log (issues only after the last "app starting"
+#   line, so old crashes don't pollute a new report), and write the combined
+#   snapshot to locale/state/last-run-<stamp>.json plus last-run.json (the
+#   publish guard reads the latter). READ-ONLY toward the system.
+# CALLED BY:      ru-fix.ps1 Get-Evidence (after patch, and by the restart
+#   worker in resume mode) and manually before publish.
+# ENTRY POINTS:   -Json -> the snapshot on stdout; -Note -> label stored in the
+#   snapshot; default -> human summary with EVIDENCE_OK / EVIDENCE_NOT_OK.
+# KEY OUTPUT:     snapshot.ok = checkClean AND verifyOk AND projectsOk AND
+#   statusRu AND settingsLocaleRu AND logOk (issueLines empty). Exit 0 even
+#   when ok=false - the caller decides; exit 1 only when collection itself
+#   throws. ru-fix.ps1 gates VERIFIED on this ok flag.
+# STATE:          writes locale/state/last-run-*.json (keeps newest 30, removes
+#   older) and last-run.json; reads settings.json (never writes it).
+# INVARIANTS:     main.log issue scan must stay bounded to the current run
+#   (lastStart); the "log issues" filter matches only SyntaxError|Unexpected
+#   token|Cannot replace unreadable settings.json|Cannot find module - Electron
+#   jump-list noise (E016) must NOT count against ok; evidence files are BOM-less.
+# MAINTENANCE:    see locale/notes/script-annotations.md.
+# =============================================================================
 [CmdletBinding()]
 param(
     [switch]$Json,
@@ -27,6 +50,26 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+function Get-RepoRoot {
+    # Walk up from this script until a .git is found; works in the internal
+    # Projects layout (three levels up) and the flat public clone (one level).
+    $dir = $PSScriptRoot
+    while ($dir) {
+        if (Test-Path -LiteralPath (Join-Path $dir '.git')) {
+            $previous = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            $out = @(& git -C $dir rev-parse --show-toplevel 2>&1 | ForEach-Object { "$_" })
+            $code = $LASTEXITCODE
+            $ErrorActionPreference = $previous
+            if ($code -eq 0 -and $out.Count -gt 0) {
+                return ($out -join "`n").Trim()
+            }
+        }
+        $dir = Split-Path -Parent $dir
+    }
+    throw "not a git repository (walked up from $PSScriptRoot)"
+}
+
 function Convert-JsonText {
     param([string]$Text)
     if (-not $Text) { return $null }
@@ -34,7 +77,7 @@ function Convert-JsonText {
     $end = $Text.LastIndexOf('}')
     if ($start -lt 0 -or $end -le $start) { return $null }
     try {
-        return ($Text.Substring($start, $end + 1) | ConvertFrom-Json)
+        return ($Text.Substring($start, $end - $start + 1) | ConvertFrom-Json)
     } catch {
         return $null
     }
@@ -47,9 +90,11 @@ function Invoke-JsonScript {
     $lines = @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $File @ScriptArgs 2>&1 | ForEach-Object { "$_" })
     $code = $LASTEXITCODE
     $ErrorActionPreference = $previous
+    $text = $lines -join "`n"
     return [pscustomobject]@{
-        Code = [int]$code
-        Text = ($lines -join "`n")
+        Code   = [int]$code
+        Text   = $text
+        Json   = (Convert-JsonText -Text $text)
     }
 }
 
@@ -98,10 +143,16 @@ function Get-LogInfo {
 }
 
 try {
-    $scripts = $PSScriptRoot
-    $stateDir = Join-Path $PSScriptRoot '..\state'
+    $repo = Get-RepoRoot
+    # Flat public clone: the repository root is the locale root itself; internal
+    # Projects layout: locale sits under <repo>\OpenChamber\locale.
+    $localeDir = Join-Path $repo 'OpenChamber\locale'
+    if (-not (Test-Path -LiteralPath $localeDir)) { $localeDir = Split-Path -Parent $PSScriptRoot }
+    $scripts = Join-Path $localeDir 'scripts'
+    $stateDir = Join-Path $localeDir 'state'
     $runScript = Join-Path $scripts 'run-russian-patch.ps1'
     $verifyScript = Join-Path $scripts 'verify-ru-patch.ps1'
+    $projectsScript = Join-Path $scripts 'repair-openchamber-projects.ps1'
     $logPath = Join-Path $env:APPDATA 'OpenChamber\logs\main.log'
     $asar = Join-Path $env:LOCALAPPDATA 'Programs\@openchamberelectron\resources\app.asar'
     $settingsPath = Join-Path $env:USERPROFILE '.config\openchamber\settings.json'
@@ -109,14 +160,17 @@ try {
     $statusResult = Invoke-JsonScript -File $runScript -ScriptArgs @('-Mode', 'status', '-Json')
     $checkResult = Invoke-JsonScript -File $runScript -ScriptArgs @('-Mode', 'check', '-Json')
     $verifyResult = Invoke-JsonScript -File $verifyScript -ScriptArgs @('-Json')
+    $projectsResult = Invoke-JsonScript -File $projectsScript -ScriptArgs @('-Mode', 'check', '-Json')
 
     $log = Get-LogInfo -Path $logPath
-    $status = Convert-JsonText -Text $statusResult.Text
-    $check = Convert-JsonText -Text $checkResult.Text
-    $verify = Convert-JsonText -Text $verifyResult.Text
+    $status = $statusResult.Json
+    $check = $checkResult.Json
+    $verify = $verifyResult.Json
+    $projects = $projectsResult.Json
 
     $checkClean = ($checkResult.Code -eq 0 -and $check -and [bool]$check.clean)
     $verifyOk = ($verifyResult.Code -eq 0 -and $verify -and [bool]$verify.ok)
+    $projectsOk = ($projectsResult.Code -eq 0 -and $projects -and [bool]$projects.ok)
     $statusRu = ($status -and [bool]$status.serverLocaleRu -and [bool]$status.desktopLocaleRu)
 
     # settings.json locale: the patcher does not touch it; if it is not "ru",
@@ -134,7 +188,7 @@ try {
     }
 
     $logOk = ($log.issueLines.Count -eq 0)
-    $ok = ($checkClean -and $verifyOk -and $statusRu -and $settingsLocaleRu -and $logOk)
+    $ok = ($checkClean -and $verifyOk -and $projectsOk -and $statusRu -and $settingsLocaleRu -and $logOk)
 
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
     $report = [ordered]@{
@@ -165,6 +219,15 @@ try {
             exists = (Test-Path -LiteralPath $settingsPath)
             locale = $settingsLocale
             ru     = $settingsLocaleRu
+        }
+        projects  = [ordered]@{
+            code       = $projectsResult.Code
+            ok         = $projectsOk
+            marker     = if ($projects) { [string]$projects.marker } else { '' }
+            count      = if ($projects) { $projects.projectCount } else { 0 }
+            healthy    = if ($projects) { $projects.healthyCount } else { 0 }
+            incomplete = if ($projects) { $projects.incompleteCount } else { 0 }
+            text       = $projectsResult.Text
         }
         check     = [ordered]@{
             code  = $checkResult.Code

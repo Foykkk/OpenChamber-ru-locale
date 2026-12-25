@@ -14,8 +14,29 @@ Exit code: 0 = OK, 1 = ошибка или битый синтаксис.
 Вернуть машинный JSON.
 
 .EXAMPLE
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\verify-ru-patch.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File locale/scripts/verify-ru-patch.ps1
 #>
+# =============================================================================
+# verify-ru-patch.ps1 - syntactic proof that the patched install is intact
+#
+# RESPONSIBILITY: extract the patched server bundles from app.asar into a temp
+#   folder, run `node --check` on them plus the ru dictionaries and the patched
+#   web bundles (list from ru-patch-state.json, or newest katex/index/
+#   penDragRelay bundles as fallback). READ-ONLY toward the installation: the
+#   temp folder is always removed; nothing in %LOCALAPPDATA% is modified.
+# CALLED BY:      ru-fix.ps1 (verify steps in auto/apply/publish) and
+#   manually after patching.
+# ENTRY POINTS:   -Json -> machine-readable { ok, errors, checked }.
+# KEY OUTPUT:     VERIFY_OK / VERIFY_FAILED; exit 0 when every checked file
+#   passes node --check, 1 on any failure (extract, syntax, missing asset).
+# STATE:          reads app.asar, web-dist assets, locale/state/
+#   ru-patch-state.json; writes only locale/state/tmp-verify-* (removed in the
+#   finally block).
+# INVARIANTS:     every native call (npx asar extract, node --check) runs under
+#   local Continue + $LASTEXITCODE decision (PS-030: stderr under Stop kills
+#   the script); temp cleanup happens even on failure.
+# MAINTENANCE:    see locale/notes/script-annotations.md.
+# =============================================================================
 [CmdletBinding()]
 param(
     [switch]$Json
@@ -23,6 +44,26 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+function Get-RepoRoot {
+    # Walk up from this script until a .git is found; works in the internal
+    # Projects layout (three levels up) and the flat public clone (one level).
+    $dir = $PSScriptRoot
+    while ($dir) {
+        if (Test-Path -LiteralPath (Join-Path $dir '.git')) {
+            $previous = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            $out = @(& git -C $dir rev-parse --show-toplevel 2>&1 | ForEach-Object { "$_" })
+            $code = $LASTEXITCODE
+            $ErrorActionPreference = $previous
+            if ($code -eq 0 -and $out.Count -gt 0) {
+                return ($out -join "`n").Trim()
+            }
+        }
+        $dir = Split-Path -Parent $dir
+    }
+    throw "not a git repository (walked up from $PSScriptRoot)"
+}
 
 function Get-NodeExe {
     $node = 'C:\Program Files\nodejs\node.exe'
@@ -58,14 +99,18 @@ function Write-Result {
 }
 
 try {
+    $repo = Get-RepoRoot
+    # Flat public clone: the repository root is the locale root itself; internal
+    # Projects layout: locale sits under <repo>\OpenChamber\locale.
+    $localeDir = Join-Path $repo 'OpenChamber\locale'
+    if (-not (Test-Path -LiteralPath $localeDir)) { $localeDir = Split-Path -Parent $PSScriptRoot }
     $node = Get-NodeExe
-    $stateDir = Join-Path $PSScriptRoot '..\state'
     $asar = Join-Path $env:LOCALAPPDATA 'Programs\@openchamberelectron\resources\app.asar'
     $assets = Join-Path $env:LOCALAPPDATA 'Programs\@openchamberelectron\resources\web-dist\assets'
     if (-not (Test-Path -LiteralPath $asar)) { throw "app.asar not found: $asar" }
     if (-not (Test-Path -LiteralPath $assets)) { throw "web-dist assets not found: $assets" }
 
-    $tmp = Join-Path $env:TEMP ("ru-verify-" + [guid]::NewGuid().ToString('N'))
+    $tmp = Join-Path $localeDir ("state\tmp-verify-" + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $tmp -Force | Out-Null
     $errors = @()
     $checked = @()
@@ -113,7 +158,7 @@ try {
     }
 
     $stateBundles = @()
-    $statePath = Join-Path $stateDir 'ru-patch-state.json'
+    $statePath = Join-Path $localeDir 'state\ru-patch-state.json'
     if (Test-Path -LiteralPath $statePath) {
         try {
             $state = [IO.File]::ReadAllText($statePath, [Text.Encoding]::UTF8) | ConvertFrom-Json

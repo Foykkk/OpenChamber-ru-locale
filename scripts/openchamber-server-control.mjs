@@ -1,3 +1,30 @@
+// =============================================================================
+// openchamber-server-control.mjs - manual client for the OpenChamber desktop
+//   service control protocol (diagnostic tool)
+//
+// RESPONSIBILITY: connect to the local named pipe openchamber-server-<hash>,
+//   run the HMAC handshake with <profile>/run/server.key, and call
+//   getServiceStatus or shutdown against the service with the given PID. Prints
+//   OPENCHAMBER_SERVICE_OK / OPENCHAMBER_SERVICE_ERROR markers. MUST NOT log
+//   protocol payloads or key material (the "Do not log" comment below is
+//   deliberate).
+// CALLED BY:      nothing in the current flow - the SYNC-side graceful-shutdown
+//   approach that used this was rejected on 2026-12-25 (a graceful/WMI worker
+//   survived restarts; HEAD's restart-openchamber.ps1 force-kill line won).
+//   Kept for manual diagnostics; still listed in ru-fix-exchange.ps1
+//   $PublishPaths so both PCs keep it.
+// ENTRY POINTS:   node openchamber-server-control.mjs <profileDir> <pid>
+//   getServiceStatus|shutdown [--ready]
+// KEY OUTPUT:     OPENCHAMBER_SERVICE_OK: <method> pid=<n>; exit codes: 2 for
+//   ENOENT/EBUSY/ECONNREFUSED/STARTING (service absent/not ready - retryable),
+//   1 for any other error.
+// STATE:          reads <profile>/run/server.key (never writes, never logs it).
+// INVARIANTS:     handshake is protocol v1 (challenge/nonce/HMAC base64url,
+//   timingSafeEqual identity check, PID match); the 3s socket timeout keeps the
+//   CLI from hanging forever.
+// MAINTENANCE:    any change to the service protocol must update this client in
+//   the same commit; `node --check` after edits.
+// =============================================================================
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createConnection } from "node:net";

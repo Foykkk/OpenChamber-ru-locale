@@ -1,17 +1,53 @@
 ﻿<#
 .SYNOPSIS
-Закрывает и заново открывает установленный OpenChamber.
+Закрывает и заново открывает установленный OpenChamber (desktop + сервисы).
 
 .DESCRIPTION
-Штатно завершает окно и локальный фоновый сервер OpenChamber. Опционально
-восстанавливает список проектов после остановки, затем запускает приложение.
+По умолчанию не изменяет настройки, проекты, чаты, базы или файлы установки.
+С -RepairDesktopProjectStore перед запуском восстанавливает desktop project
+store из локального settings.json после полного закрытия приложения.
+Полная перезагрузка останавливает также вспомогательные сервисы
+(OpenChamber Server / Git / Files): если старый сервис переживает рестарт,
+новый desktop прикрепляется к нему и показывает устаревшие данные
+(например, пустой список проектов).
+С -NoForce выполняется только вежливое закрытие desktop: без force-убийства
+и без остановки сервисов (осторожный ручной режим).
 #>
+# =============================================================================
+# restart-openchamber.ps1 - controlled close/relaunch of the installed app
+#
+# RESPONSIBILITY: stop the OpenChamber desktop family (and optionally the
+#   Server/Git/Files services), optionally rebuild the desktop project store
+#   from settings.json while everything is closed, then relaunch and verify.
+#   MUST NOT edit settings/preferences/chat data; the only write path is the
+#   leveldb projects key via the repair helper (behind a backup).
+# CALLED BY:      ru-fix.ps1 Start-RestartWorker (worker template runs it with
+#   -RepairDesktopProjectStore inside the restart mutex) and manually.
+# ENTRY POINTS:   -GraceSeconds (wait budget for graceful close), -StartDelaySeconds,
+#   -ContinuationLog (append every marker to the worker's automatic-restart.log),
+#   -RepairDesktopProjectStore (prepare tools + rebuild store), -NoForce (graceful
+#   only; used for the cautious manual mode).
+# KEY OUTPUT:     OPENCHAMBER_RESTART: desktopPids/servicePids/family stopped;
+#   PREPARE_TOOLS_OK; DESKTOP_PROJECT_STORE_BACKUP_CREATED / _REPAIRED / _OK;
+#   OPENCHAMBER_RESTART_OK: pid=... ; errors OPENCHAMBER_RESTART_ERROR: <why>.
+#   Exit codes: 0 ok; 1 executable missing; 2 still running after graceful
+#   close (-NoForce); 4 store repair failed OR app did not start; 5 repair-tools
+#   preparation failed (app still alive - safe point to fix npm/network first).
+# STATE:          reads %LOCALAPPDATA%\Programs\@openchamberelectron (exe,
+#   services), %APPDATA%\OpenChamber\Local Storage\leveldb (+ .bak-* copies it
+#   creates), settings.json (read-only); writes the continuation log.
+# INVARIANTS:     tools preparation MUST stay before the stop steps (a failure
+#   there leaves the app alive; the same failure inside step 3 would not);
+#   desktop detection excludes Chromium helper processes (--type=) but family
+#   stop covers all processes of the main exe; services must die together with
+#   the desktop or the new instance attaches to stale data.
+# MAINTENANCE:    see locale/notes/script-annotations.md - marker strings are
+#   parsed by ru-fix.ps1/the worker template; keep them byte-identical.
+# =============================================================================
 [CmdletBinding()]
 param(
-    [ValidateRange(1, 120)]
-    [int]$GraceSeconds = 20,
-    [ValidateRange(1, 120)]
-    [int]$StartupSeconds = 40,
+    [int]$GraceSeconds = 10,
+    [int]$StartDelaySeconds = 2,
     [string]$ContinuationLog = '',
     [switch]$RepairDesktopProjectStore,
     [switch]$NoForce
@@ -20,27 +56,38 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$install = Join-Path $env:LOCALAPPDATA 'Programs\@openchamberelectron'
-$exe = Join-Path $install 'OpenChamber.exe'
-$serviceExe = Join-Path $install 'OpenChamber Server.exe'
-$profileDir = Join-Path $env:APPDATA 'OpenChamber'
-$controlScript = Join-Path $PSScriptRoot 'openchamber-server-control.mjs'
+$exe = Join-Path $env:LOCALAPPDATA 'Programs\@openchamberelectron\OpenChamber.exe'
+$installDir = Split-Path -Parent $exe
 $sessionId = (Get-Process -Id $PID).SessionId
-$clock = [Diagnostics.Stopwatch]::StartNew()
 
-function Get-OpenChamberComponents {
-    Get-CimInstance Win32_Process -Filter "SessionId=$sessionId AND (Name LIKE 'OpenChamber%' OR Name LIKE 'opencode%')" |
-        Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith("$install\", [StringComparison]::OrdinalIgnoreCase) }
+function Get-OpenChamberDesktop {
+    # Chromium helpers have the same executable name but are not desktop instances.
+    Get-CimInstance Win32_Process -Filter "Name='OpenChamber.exe' AND SessionId=$sessionId" |
+        Where-Object { $_.ExecutablePath -eq $exe -and $_.CommandLine -and $_.CommandLine -notmatch '\s--type(?:=|\s)' } |
+        ForEach-Object { Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue }
 }
 
-function Get-Desktop {
-    param($Components)
-    $Components | Where-Object { $_.ExecutablePath -eq $exe -and $_.CommandLine -and $_.CommandLine -notmatch '\s--type(?:=|\s)' }
+function Get-OpenChamberMainFamily {
+    # Every process of the main executable (desktop instance plus its helpers).
+    Get-CimInstance Win32_Process -Filter "Name='OpenChamber.exe' AND SessionId=$sessionId" |
+        Where-Object { $_.ExecutablePath -eq $exe } |
+        ForEach-Object { Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue }
+}
+
+function Get-OpenChamberServices {
+    # Auxiliary long-lived services. If one of them survives a restart, the
+    # freshly launched desktop attaches to the stale instance and shows stale
+    # data (empty project list, "Cannot replace unreadable settings.json").
+    Get-Process -Name 'OpenChamber Server', 'OpenChamber Git', 'OpenChamber Files' -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -and $_.Path.StartsWith($installDir, [System.StringComparison]::OrdinalIgnoreCase) }
 }
 
 function Write-Continuation {
+    # Single funnel for everything that must survive into the worker's
+    # automatic-restart.log: stdout plus (optionally) the log file. The worker
+    # template captures stdout of this script; the log keeps the record when
+    # the window is closed or killed.
     param([string]$Message)
-    $Message = "{0:O} elapsedMs={1} {2}" -f [DateTimeOffset]::Now, $clock.ElapsedMilliseconds, $Message
     Write-Output $Message
     if ($ContinuationLog) {
         $parent = Split-Path -Parent $ContinuationLog
@@ -51,161 +98,205 @@ function Write-Continuation {
     }
 }
 
+function Prepare-RepairTools {
+    # Prepare the classic-level module BEFORE the application is closed: step 3
+    # then only reads an already-installed module, so an npm policy change or a
+    # network failure can no longer leave OpenChamber shut down without being
+    # able to start it again.
+    $toolDirectory = Join-Path $env:TEMP 'openchamber-ru-fix-leveldb'
+    $moduleDirectory = Join-Path $toolDirectory 'node_modules\classic-level'
+    if (Test-Path -LiteralPath (Join-Path $moduleDirectory 'index.js') -PathType Leaf) {
+        Write-Continuation 'PREPARE_TOOLS_OK: classic-level уже установлен'
+        return
+    }
+    $node = Get-Command node.exe -ErrorAction SilentlyContinue
+    $npm = Get-Command npm.cmd -ErrorAction SilentlyContinue
+    if (-not $node -or -not $npm) {
+        throw 'node.exe and npm.cmd are required for desktop project store repair'
+    }
+    New-Item -ItemType Directory -Path $toolDirectory -Force | Out-Null
+    # npm can write policy warnings (npm 11 allowScripts) to stderr; under
+    # $ErrorActionPreference = 'Stop' a 2>&1 redirect turns them into
+    # terminating errors, so collect the output under Continue and decide by
+    # exit code alone.
+    $previousEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $installOutput = @(& $npm.Source install --prefix $toolDirectory --no-save --no-package-lock --no-fund --no-audit 'classic-level@3.0.0' 2>&1)
+        $installCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previousEap
+    }
+    foreach ($line in @($installOutput)) { Write-Continuation ([string]$line) }
+    if ($installCode -ne 0) { throw 'classic-level installation failed' }
+    Write-Continuation 'PREPARE_TOOLS_OK: classic-level установлен'
+}
+
 function Repair-DesktopProjectStore {
+    # Rebuild the desktop project list inside leveldb from settings.json.
+    # Requires: the app family already stopped (the store is lock-free only
+    # then), the helper's classic-level module prepared by Prepare-RepairTools,
+    # and a fresh .bak copy taken here before any write. Success is decided by
+    # the helper's exit code AND its OK/REPAIRED marker - never by exceptions
+    # alone (PS-030: stderr output must not abort the run under Stop).
     $databasePath = Join-Path $env:APPDATA 'OpenChamber\Local Storage\leveldb'
     $settingsPath = Join-Path $env:USERPROFILE '.config\openchamber\settings.json'
     $helper = Join-Path $PSScriptRoot 'repair-openchamber-project-store.cjs'
+    if (-not (Test-Path -LiteralPath $databasePath -PathType Container)) {
+        throw 'desktop project store is missing'
+    }
+    if (-not (Test-Path -LiteralPath $settingsPath -PathType Leaf)) {
+        throw 'settings file is missing'
+    }
+    if (-not (Test-Path -LiteralPath $helper -PathType Leaf)) {
+        throw 'desktop project store helper is missing'
+    }
     $node = Get-Command node.exe -ErrorAction SilentlyContinue
     $npm = Get-Command npm.cmd -ErrorAction SilentlyContinue
-    if (-not (Test-Path -LiteralPath $databasePath -PathType Container)) { throw 'desktop project store is missing' }
-    if (-not (Test-Path -LiteralPath $settingsPath -PathType Leaf)) { throw 'settings file is missing' }
-    if (-not (Test-Path -LiteralPath $helper -PathType Leaf)) { throw 'desktop project store helper is missing' }
-    if (-not $node -or -not $npm) { throw 'node.exe and npm.cmd are required for desktop project store repair' }
+    if (-not $node -or -not $npm) {
+        throw 'node.exe and npm.exe are required for desktop project store repair'
+    }
 
     $toolDirectory = Join-Path $env:TEMP 'openchamber-ru-fix-leveldb'
     $moduleDirectory = Join-Path $toolDirectory 'node_modules\classic-level'
     if (-not (Test-Path -LiteralPath (Join-Path $moduleDirectory 'index.js') -PathType Leaf)) {
-        New-Item -ItemType Directory -Path $toolDirectory -Force | Out-Null
-        $installOutput = @(& $npm.Source install --prefix $toolDirectory --no-save --no-package-lock --no-fund --no-audit 'classic-level@3.0.0' 2>&1)
-        if ($LASTEXITCODE -ne 0) { foreach ($line in $installOutput) { Write-Continuation ([string]$line) }; throw 'classic-level installation failed' }
+        # Preparation now runs before the application is closed
+        # (Prepare-RepairTools); a missing module here means that step never
+        # ran or was skipped.
+        throw 'classic-level module is missing: prepare tools before closing the app'
     }
 
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmssfff'
     $backupPath = "$databasePath.bak-$stamp"
     Copy-Item -LiteralPath $databasePath -Destination $backupPath -Recurse
     Write-Continuation "DESKTOP_PROJECT_STORE_BACKUP_CREATED: $backupPath"
+
     $previousNodePath = $env:NODE_PATH
+    $previousEap = $ErrorActionPreference
     $env:NODE_PATH = Join-Path $toolDirectory 'node_modules'
-    $output = @(& $node.Source $helper $databasePath $settingsPath 2>&1)
-    $code = $LASTEXITCODE
-    $env:NODE_PATH = $previousNodePath
-    foreach ($line in $output) { Write-Continuation ([string]$line) }
-    if ($code -ne 0 -or -not ($output -match 'DESKTOP_PROJECT_STORE_(OK|REPAIRED)')) { throw 'desktop project store repair failed' }
-}
-
-function Invoke-ServiceControl {
-    param([string]$NodeExe, [int]$ServiceId, [string]$Method)
-    # Native stderr is captured without allowing PowerShell 5.1 to interrupt recovery.
+    # Same reasoning as the npm install above: the helper may write diagnostics to
+    # stderr, and under 'Stop' a 2>&1 redirect would abort the repair.
     $ErrorActionPreference = 'Continue'
-    $output = @(& $NodeExe $controlScript $profileDir $ServiceId $Method 2>&1)
-    if ($LASTEXITCODE -ne 0) { throw ($output -join "`n") }
-    Write-Continuation ($output -join "`n")
-}
-
-function Wait-ForExit {
-    param([Diagnostics.Process[]]$Processes, [string]$Stage)
-    $deadline = $clock.ElapsedMilliseconds + $GraceSeconds * 1000
-    foreach ($process in $Processes) {
-        $left = [Math]::Max(0, $deadline - $clock.ElapsedMilliseconds)
-        if (-not $process.WaitForExit([int]$left)) {
-            throw "$Stage timed out; pid=$($process.Id)"
-        }
+    try {
+        $output = @(& $node.Source $helper $databasePath $settingsPath 2>&1)
+        $code = $LASTEXITCODE
+    } finally {
+        $env:NODE_PATH = $previousNodePath
+        $ErrorActionPreference = $previousEap
+    }
+    foreach ($line in @($output)) {
+        Write-Continuation ([string]$line)
+    }
+    if ($code -ne 0 -or -not ($output -match 'DESKTOP_PROJECT_STORE_(OK|REPAIRED)')) {
+        throw 'desktop project store repair failed'
     }
 }
 
-if ($sessionId -eq 0 -or -not (Test-Path -LiteralPath $exe -PathType Leaf)) {
-    Write-Continuation 'OPENCHAMBER_RESTART_ERROR: desktop session or executable unavailable'
+if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
+    Write-Continuation "OPENCHAMBER_RESTART_ERROR: executable not found: $exe"
     exit 1
 }
 
-$closing = $false
-$app = $null
-try {
-    $components = @(Get-OpenChamberComponents)
-    $desktop = @(Get-Desktop $components)
-    $servers = @($components | Where-Object ExecutablePath -eq $serviceExe)
-    if ($desktop.Count -gt 1 -or $servers.Count -gt 1) {
-        throw 'multiple OpenChamber instances in this session; cannot select one profile'
+# Prepare the repair toolchain while the application is still running: a
+# preparation failure here is harmless (nothing has been stopped yet), while
+# the same failure inside step 3 would leave OpenChamber shut down.
+if ($RepairDesktopProjectStore) {
+    Write-Output 'Подготовка инструмента ремонта store (до закрытия приложения) …'
+    try {
+        Prepare-RepairTools
+    } catch {
+        Write-Continuation ("OPENCHAMBER_RESTART_ERROR: repair tools preparation failed: {0}" -f $_.Exception.Message)
+        exit 5
     }
-    $node = Get-Command node.exe -CommandType Application | Select-Object -First 1
-    if (-not (Test-Path -LiteralPath $controlScript -PathType Leaf)) { throw 'service control helper is missing' }
-    if ($servers.Count) {
-        Invoke-ServiceControl $node.Source $servers[0].ProcessId 'getServiceStatus'
-    }
+}
 
-    $components | ForEach-Object { Write-Continuation "OPENCHAMBER_OLD_COMPONENT: pid=$($_.ProcessId) name=$($_.Name)" }
-    # Keep process handles so a reused PID is never mistaken for the old process.
-    $old = @($components | ForEach-Object {
-        $process = Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue
-        if ($process) {
-            try { $null = $process.Handle; $process } catch { if (-not $process.HasExited) { throw } }
-        }
-    })
-    $closing = $true
-    if ($desktop.Count) {
-        $gui = $old | Where-Object Id -eq $desktop[0].ProcessId
-        if ($gui -and -not $gui.HasExited) {
-            if ($gui.MainWindowHandle -eq 0) {
-                # The single-instance app reveals its existing window on activation.
-                Start-Process -FilePath $exe -WorkingDirectory $install
-                $deadline = $clock.ElapsedMilliseconds + $GraceSeconds * 1000
-                do {
-                    Start-Sleep -Milliseconds 100
-                    $gui.Refresh()
-                } while (-not $gui.HasExited -and $gui.MainWindowHandle -eq 0 -and $clock.ElapsedMilliseconds -lt $deadline)
-            }
-            if (-not $gui.HasExited -and -not $gui.CloseMainWindow()) {
-                throw "could not request desktop close; pid=$($gui.Id)"
-            }
-            Wait-ForExit -Processes @($gui) -Stage 'desktop shutdown'
-            Write-Continuation "OPENCHAMBER_DESKTOP_STOPPED: pid=$($gui.Id)"
-        }
-    }
+# Step 1: stop the desktop instance, then the auxiliary services.
+Write-Output 'Шаг 1/5: закрываю OpenChamber (desktop) …'
+$processes = @(Get-OpenChamberDesktop)
+Write-Continuation "OPENCHAMBER_RESTART: desktopPids=$(($processes | ForEach-Object Id) -join ',')"
 
-    if ($servers.Count) {
-        $server = $old | Where-Object Id -eq $servers[0].ProcessId
-        if ($server -and -not $server.HasExited) {
-            Invoke-ServiceControl $node.Source $server.Id 'shutdown'
-            Wait-ForExit -Processes @($server) -Stage 'service shutdown'
+foreach ($process in $processes) {
+    try {
+        if ($process.MainWindowHandle -ne 0) {
+            [void]$process.CloseMainWindow()
         }
-        Write-Continuation "OPENCHAMBER_SERVICE_STOPPED: pid=$($servers[0].ProcessId)"
+    } catch {
+        Write-Continuation "OPENCHAMBER_RESTART: graceful close skipped for pid=$($process.Id)"
     }
-    # Crashpad can outlive Electron and does not own application state or the server.
-    $crashpadIds = @($components | Where-Object CommandLine -Match '\s--type=crashpad-handler(?:\s|$)' | ForEach-Object ProcessId)
-    Wait-ForExit -Processes @($old | Where-Object Id -NotIn $crashpadIds) -Stage 'component shutdown'
-    $remaining = @(Get-OpenChamberComponents | Where-Object CommandLine -NotMatch '\s--type=crashpad-handler(?:\s|$)')
-    if ($remaining.Count) { throw "components appeared during shutdown; pids=$($remaining.ProcessId -join ',')" }
-    foreach ($crashpad in @($old | Where-Object { $_.Id -in $crashpadIds -and -not $_.HasExited })) {
-        Write-Continuation "OPENCHAMBER_CRASHPAD_RETAINED: pid=$($crashpad.Id)"
-    }
-    Write-Continuation 'OPENCHAMBER_COMPONENTS_STOPPED'
+}
 
-    if ($RepairDesktopProjectStore) {
+$deadline = [DateTime]::UtcNow.AddSeconds([Math]::Max(0, $GraceSeconds))
+do {
+    Start-Sleep -Milliseconds 250
+    $remaining = @(Get-OpenChamberDesktop)
+} while ($remaining.Count -gt 0 -and [DateTime]::UtcNow -lt $deadline)
+
+if (@($remaining).Count -gt 0) {
+    if ($NoForce) {
+        Write-Continuation 'OPENCHAMBER_RESTART_ERROR: processes still running after graceful close'
+        exit 2
+    }
+    Write-Output 'Шаг 1/5: принудительно останавливаю оставшиеся desktop-процессы …'
+    foreach ($process in @(Get-OpenChamberMainFamily)) {
+        Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+    }
+}
+
+if (-not $NoForce) {
+    Write-Output 'Шаг 1/5: останавливаю сервисы (Server/Git/Files) …'
+    $services = @(Get-OpenChamberServices)
+    Write-Continuation "OPENCHAMBER_RESTART: servicePids=$(($services | ForEach-Object Id) -join ',')"
+    foreach ($service in $services) {
+        Stop-Process -Id $service.Id -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# Step 2: verify that nothing of the family is left (a restarted service may
+# respawn during the close; retry the stop before giving up).
+Write-Output 'Шаг 2/5: проверяю, что все процессы остановлены …'
+for ($attempt = 0; $attempt -lt 3; $attempt++) {
+    Start-Sleep -Seconds 2
+    $leftDesktop = @(Get-OpenChamberMainFamily)
+    $leftServices = @(Get-OpenChamberServices)
+    if (($leftDesktop.Count + $leftServices.Count) -eq 0) { break }
+    if ($NoForce) { break }
+    foreach ($process in $leftDesktop) {
+        Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+    }
+    foreach ($service in $leftServices) {
+        Stop-Process -Id $service.Id -Force -ErrorAction SilentlyContinue
+    }
+}
+if (@($leftDesktop).Count + @($leftServices).Count -gt 0) {
+    Write-Continuation "OPENCHAMBER_RESTART_ERROR: could not close all OpenChamber processes: desktop=$(($leftDesktop | ForEach-Object Id) -join ','), services=$(($leftServices | ForEach-Object Id) -join ',')"
+    exit 3
+}
+Write-Continuation 'OPENCHAMBER_RESTART: family stopped, 0 remaining'
+
+# Step 3: repair the desktop project store before the app re-reads it.
+if ($RepairDesktopProjectStore) {
+    Write-Output 'Шаг 3/5: восстанавливаю store проектов из settings.json …'
+    try {
         Repair-DesktopProjectStore
+    } catch {
+        Write-Continuation ("OPENCHAMBER_RESTART_ERROR: desktop project store repair failed: {0}" -f $_.Exception.Message)
+        exit 4
     }
-
-    $app = Start-Process -FilePath $exe -WorkingDirectory $install -PassThru
-    Write-Continuation "OPENCHAMBER_START_REQUESTED: pid=$($app.Id)"
-    $deadline = $clock.ElapsedMilliseconds + $StartupSeconds * 1000
-    do {
-        $app.Refresh()
-        if ($app.HasExited) { throw "new desktop exited with code $($app.ExitCode)" }
-        $fresh = @(Get-OpenChamberComponents | Where-Object ExecutablePath -eq $serviceExe)
-        if ($app.MainWindowHandle -ne 0 -and (-not $servers.Count -or $fresh.Count -eq 1)) {
-            if ($servers.Count) {
-                $ErrorActionPreference = 'Continue'
-                $status = @(& $node.Source $controlScript $profileDir $fresh[0].ProcessId getServiceStatus --ready 2>&1)
-                $code = $LASTEXITCODE
-                $ErrorActionPreference = 'Stop'
-                if ($code -eq 2) {
-                    Start-Sleep -Milliseconds 150
-                    continue
-                }
-                if ($code -ne 0) { throw ($status -join "`n") }
-                Write-Continuation ($status -join "`n")
-            }
-            $serviceId = if ($fresh.Count -eq 1) { $fresh[0].ProcessId } else { 'none' }
-            Write-Continuation "OPENCHAMBER_RESTART_OK: pid=$($app.Id) serverPid=$serviceId"
-            exit 0
-        }
-        Start-Sleep -Milliseconds 150
-    } while ($clock.ElapsedMilliseconds -lt $deadline)
-    throw 'new desktop or its server did not start before the deadline'
-} catch {
-    Write-Continuation "OPENCHAMBER_RESTART_ERROR: $($_.Exception.Message)"
-    if ($closing -and -not $app -and -not @(Get-Desktop @(Get-OpenChamberComponents)).Count) {
-        $recovered = Start-Process -FilePath $exe -WorkingDirectory $install -PassThru
-        Write-Continuation "OPENCHAMBER_RECOVERY_START_REQUESTED: pid=$($recovered.Id)"
-    }
-    exit 1
 }
+
+# Step 4: launch.
+Write-Output 'Шаг 4/5: запускаю OpenChamber …'
+Start-Sleep -Seconds ([Math]::Max(0, $StartDelaySeconds))
+$app = Start-Process -FilePath $exe -WorkingDirectory (Split-Path -Parent $exe) -PassThru
+Start-Sleep -Seconds 2
+
+# Step 5: verify.
+Write-Output 'Шаг 5/5: проверяю запуск …'
+if ($app.HasExited) {
+    Write-Continuation 'OPENCHAMBER_RESTART_ERROR: application did not start'
+    exit 4
+}
+
+Write-Continuation "OPENCHAMBER_RESTART_OK: pid=$($app.Id)"
+Write-Output "Готово: OpenChamber запущен (pid $($app.Id))."
+exit 0

@@ -13,6 +13,27 @@ SHA-256 копии и разбирает JSON. Если самая свежая 
 .EXAMPLE
 powershell -NoProfile -ExecutionPolicy Bypass -File locale/scripts/backup-openchamber-config.ps1
 #>
+# =============================================================================
+# backup-openchamber-config.ps1 - safe config backup before any RU patch run
+#
+# RESPONSIBILITY: copy ~/.config/openchamber/{settings,preferences}.json next
+#   to the source as *.bak-<stamp>, verify each copy by SHA-256, and report
+#   locale/projects counts. MUST NOT modify the originals or the backup folder
+#   beyond creating new .bak files (idempotent: skips when the newest backup
+#   already matches by hash).
+# CALLED BY:      ru-fix.ps1 (Backup configs step, every non-resume mode) and
+#   manually before patching.
+# ENTRY POINTS:   -Json -> machine-readable JSON on stdout; default -> human
+#   lines BACKUP_OK / BACKUP_SKIP / BACKUP_MISSING.
+# KEY OUTPUT:     BACKUP_OK: <path> locale=.. projects=.. ; exit 0. On any
+#   error: ERROR: ... and exit 1 (JSON mode: { ok:false, error }).
+# STATE:          reads ~/.config/openchamber/*.json and existing *.bak-*;
+#   writes new *.bak-<yyyyMMdd-HHmmss> files in the same folder.
+# INVARIANTS:     backup hash must match source or the run throws (never keep a
+#   corrupt backup); the newest matching backup is reused, not duplicated.
+# MAINTENANCE:    see locale/notes/script-annotations.md - keep this header
+#   truthful on behaviour changes; parse-check after edits.
+# =============================================================================
 [CmdletBinding()]
 param(
     [switch]$Json

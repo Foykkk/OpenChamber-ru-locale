@@ -16,6 +16,26 @@ check | offline | status | patch | heal
 .EXAMPLE
 powershell -NoProfile -ExecutionPolicy Bypass -File locale/scripts/run-russian-patch.ps1 -Mode status -Json
 #>
+# =============================================================================
+# run-russian-patch.ps1 - thin launcher for patch-russian-locale.py
+#
+# RESPONSIBILITY: locate a Python 3 interpreter (local installs 3.14..3.11
+#   first, then PATH python.exe, then the py launcher), map the -Mode value to
+#   the patcher's CLI flags and forward the exit code unchanged. Owns nothing:
+#   all patching logic lives in patch-russian-locale.py.
+# CALLED BY:      ru-fix.ps1 (status/check/offline/patch steps via Invoke-PS)
+#   and manually (the readme cheat sheet).
+# ENTRY POINTS:   -Mode check|offline|status|patch|heal; -Json adds --json for
+#   check/status so callers can parse machine output instead of regexing text.
+# KEY OUTPUT:     whatever the patcher prints; exit code = patcher's code
+#   (ru-fix.ps1 gates on it: e.g. status pendingTranslations drives the
+#   translation-completeness gate).
+# STATE:          none of its own; the patcher writes locale/data + state.
+# INVARIANTS:     the Mode->flags mapping and the candidate list are the contract
+#   with the patcher; keep both in sync when patch-russian-locale.py changes;
+#   never swallow the exit code (ru-fix gates on it).
+# MAINTENANCE:    see locale/notes/script-annotations.md.
+# =============================================================================
 param(
     [Parameter(Position = 0)]
     [ValidateSet('check', 'offline', 'status', 'patch', 'heal')]

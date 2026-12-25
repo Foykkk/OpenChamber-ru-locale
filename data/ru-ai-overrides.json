@@ -1,0 +1,9 @@
+{
+  "agents.builtin.explore": "Исследовать",
+  "agents.builtin.general": "Общие",
+  "branchPickerDialog.description.selectProject": "Выберите проект, чтобы просмотреть ветки",
+  "branchPickerDialog.state.noMatchingBranches": "Нет соответствующих веток",
+  "branchPickerDialog.state.noProjectSelected": "Проект не выбран",
+  "branchPickerDialog.toast.branchDeleted": "Ветка удалена",
+  "branchPickerDialog.toast.confirmAgainToForceDelete": "Подтвердите ещё раз, чтобы принудительно удалить"
+}
